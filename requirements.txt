@@ -1,0 +1,5 @@
+moderngl>=5.10
+pygame>=2.5
+numpy>=1.26
+pillow>=10.0
+pytest>=8.0

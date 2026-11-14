@@ -1,0 +1,212 @@
+"""VISCA packets in the shape the PTZOptics controller actually sends."""
+
+from __future__ import annotations
+
+import socket
+import sys
+from pathlib import Path
+
+import pytest
+
+from ptz import PAN_LIMIT_UNITS, PtzState, aim_direction
+from visca_server import COMPLETED, ViscaCodec, ViscaServer
+
+CONTROLLER = Path(r"C:\Code\Repos\Camera-controller")
+
+
+def _builder():
+    if not (CONTROLLER / "visca.py").is_file():
+        pytest.skip("Camera-controller is not beside this project")
+    sys.path.insert(0, str(CONTROLLER))
+    from visca import ViscaCommandBuilder
+
+    return ViscaCommandBuilder("ptzoptics")
+
+
+def _parser():
+    sys.path.insert(0, str(CONTROLLER))
+    from visca import ViscaParser
+
+    return ViscaParser("ptzoptics")
+
+
+def _packet(builder, name, *args):
+    return bytes.fromhex(builder.build_command(name, *args))
+
+
+def _decode_signed(packet: bytes, start: int) -> int:
+    value = 0
+    for offset in range(4):
+        value = (value << 4) | packet[start + offset]
+    if value >= 0x8000:
+        value -= 0x10000
+    return value
+
+
+def test_empty_and_unknown_commands_complete():
+    codec = ViscaCodec(PtzState())
+    assert codec.handle(b"") == COMPLETED
+    assert codec.handle(bytes.fromhex("81aabbccff")) == COMPLETED
+
+
+def test_focus_mode_inquiry_matches_controller_startup():
+    builder = _builder()
+    parser = _parser()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["focus_mode"]))
+    assert reply == bytes.fromhex("905002ff")
+    assert parser.interpret_inquire(reply.hex()) == ["02"]
+
+    codec.handle(_packet(builder, "focus_mode_manual"))
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["focus_mode"]))
+    assert reply == bytes.fromhex("905003ff")
+    assert parser.interpret_inquire(reply.hex()) == ["03"]
+    assert ptz.inquiry_focus_auto() is False
+
+
+def test_pan_drive_then_stop():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    assert codec.handle(_packet(builder, "pan_left", 7, 7)) == COMPLETED
+    ptz.update(0.5)
+    assert ptz.pan_units < -100
+    stopped = ptz.pan_units
+    codec.handle(_packet(builder, "pan_stop", 0, 0))
+    ptz.update(0.5)
+    assert ptz.pan_units == pytest.approx(stopped)
+
+
+def test_speed_above_24_is_capped():
+    ptz = PtzState()
+    ptz.pan_drive(1, 0, 255, 0)
+    fast = ptz.pan_rate
+    ptz.pan_drive(1, 0, 24, 0)
+    assert fast == ptz.pan_rate
+    ptz.update(30)
+    assert ptz.pan_units == pytest.approx(PAN_LIMIT_UNITS)
+
+
+def test_absolute_pan_tilt_round_trip():
+    builder = _builder()
+    parser = _parser()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "pan_direct_abs", 24, 24, 1000, 400))
+    ptz.update(3.0)
+    pan, tilt = ptz.inquiry_pan_tilt()
+    assert pan == 1000
+    assert tilt == 400
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["pan_tilt_pos"]))
+    assert _decode_signed(reply, 2) == 1000
+    assert _decode_signed(reply, 6) == 400
+    parsed = parser.interpret_inquire(reply.hex())
+    assert parsed[0] == "00030e08"
+    assert parsed[1] == "00010900"
+
+
+def test_relative_pan():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "pan_direct_abs", 24, 24, 200, 0))
+    ptz.update(2.0)
+    codec.handle(_packet(builder, "pan_direct_rel", 24, 24, 150, 50))
+    ptz.update(2.0)
+    pan, tilt = ptz.inquiry_pan_tilt()
+    assert pan == 350
+    assert tilt == 50
+
+
+def test_zoom_direct_and_inquiry_scale():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "zoom_direct", 4096))
+    assert ptz.zoom == 4096
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["zoom_pos"]))
+    assert len(reply) == 7
+    assert reply[0:2] == bytes.fromhex("9050")
+    assert reply[-1] == 0xFF
+
+    codec.handle(_packet(builder, "zoom_tele_std"))
+    ptz.update(0.4)
+    assert ptz.zoom > 4096
+    held = ptz.zoom
+    codec.handle(_packet(builder, "zoom_stop"))
+    ptz.update(0.4)
+    assert ptz.zoom == held
+
+
+def test_focus_direct_from_controller_builder():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "focus_direct", 850))
+    assert ptz.focus == 850
+    assert ptz.inquiry_focus_auto() is False
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["focus_pos"]))
+    assert _decode_signed(reply, 2) == 850
+
+
+def test_preset_recall_returns_to_stored_pose():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "pan_direct_abs", 24, 24, 800, 120))
+    codec.handle(_packet(builder, "zoom_direct", 20000))
+    ptz.update(2.0)
+    codec.handle(_packet(builder, "preset_set", 4))
+    codec.handle(_packet(builder, "pan_direct_abs", 24, 24, 0, 0))
+    codec.handle(_packet(builder, "zoom_direct", 0))
+    ptz.update(2.0)
+    assert ptz.inquiry_pan_tilt() == (0, 0)
+    codec.handle(_packet(builder, "preset_recall", 4))
+    ptz.update(3.0)
+    assert ptz.inquiry_pan_tilt() == (800, 120)
+    assert ptz.zoom == 20000
+
+
+def test_power_and_flip():
+    builder = _builder()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    codec.handle(_packet(builder, "power_off"))
+    assert ptz.inquiry_power() is False
+    reply = codec.handle(bytes.fromhex(builder.commands["inq"]["other_block"]))
+    assert reply[2] == 0x00
+    assert len(reply) == 16
+    codec.handle(_packet(builder, "power_on"))
+    assert ptz.inquiry_power() is True
+    codec.handle(_packet(builder, "flip_h"))
+    view = ptz.snapshot()
+    assert view.flip_h is True
+    assert view.flip_v is False
+    assert view.power is True
+
+
+def test_udp_server_answers_like_the_controller_socket():
+    ptz = PtzState()
+    server = ViscaServer(ptz, host="127.0.0.1", port=18765)
+    assert server.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(1.0)
+    try:
+        sock.connect(("127.0.0.1", 18765))
+        sock.send(bytes.fromhex("81090438ff"))
+        assert sock.recv(256) == bytes.fromhex("905002ff")
+        sock.send(b"")
+        assert sock.recv(256) == bytes.fromhex("9051ff")
+    finally:
+        sock.close()
+        server.close()
+
+
+def test_home_aim_frames_the_stage():
+    home = aim_direction(0, 0)
+    assert home[2] < -0.9
+    assert home[1] < 0
+    assert abs(float(home[0])) < 0.05
+    right = aim_direction(25, 0)
+    assert right[0] > 0.25
