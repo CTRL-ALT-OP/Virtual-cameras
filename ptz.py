@@ -80,6 +80,25 @@ def aim_direction(pan_deg: float, tilt_deg: float) -> np.ndarray:
     )
 
 
+@dataclass(frozen=True)
+class Inquiry:
+    """Integers a VISCA inquiry reports. Zoom is the 16-bit inquiry scale."""
+
+    pan: int
+    tilt: int
+    zoom: int
+    focus: int
+    focus_auto: bool
+    power: bool
+    flip_h: bool
+    flip_v: bool
+    brightness: int
+    contrast: int
+    wb_mode: int
+    color_temp: int
+    backlight: bool
+
+
 @dataclass
 class PtzView:
     pan_deg: float
@@ -112,7 +131,9 @@ class PtzState:
         self.contrast = 128
         self.gain = 0
         self.wb = (1.0, 1.0, 1.0)
+        self.wb_mode = 0
         self.color_temp = 28
+        self.backlight = False
         self.mode = "idle"
         self.pan_rate = 0.0
         self.tilt_rate = 0.0
@@ -270,9 +291,15 @@ class PtzState:
             current = getattr(self, name)
             setattr(self, name, max(0, min(255, int(current) + delta)))
 
-    def set_wb(self, tint: tuple[float, float, float]) -> None:
+    def set_wb(self, tint: tuple[float, float, float], mode: int | None = None) -> None:
         with self._lock:
             self.wb = tint
+            if mode is not None:
+                self.wb_mode = mode
+
+    def set_backlight(self, on: bool) -> None:
+        with self._lock:
+            self.backlight = on
 
     def set_color_temp(self, value: int) -> None:
         with self._lock:
@@ -284,6 +311,7 @@ class PtzState:
 
     def _apply_color_temp(self, value: int) -> None:
         self.color_temp = max(0, min(55, int(value)))
+        self.wb_mode = 0x20
         t = self.color_temp / 55.0
         self.wb = (1.08 - 0.18 * t, 1.0, 0.90 + 0.16 * t)
 
@@ -410,6 +438,28 @@ class PtzState:
             self.blur = 0.0
         else:
             self.blur = min(1.0, (err - 0.08) / 0.45)
+
+    def inquiry(self) -> Inquiry:
+        with self._lock:
+            if self.zoom <= 0:
+                zoom = 0
+            else:
+                zoom = min(ZOOM_INQUIRY_MAX, int(self.zoom * ZOOM_INQUIRY_MAX / ZOOM_MAX))
+            return Inquiry(
+                pan=int(round(self.pan_units)),
+                tilt=int(round(self.tilt_units)),
+                zoom=zoom,
+                focus=int(self.focus),
+                focus_auto=self.focus_auto,
+                power=self.power,
+                flip_h=self.flip_h,
+                flip_v=self.flip_v,
+                brightness=self.brightness,
+                contrast=self.contrast,
+                wb_mode=self.wb_mode,
+                color_temp=self.color_temp,
+                backlight=self.backlight,
+            )
 
     def inquiry_pan_tilt(self) -> tuple[int, int]:
         with self._lock:

@@ -5,6 +5,9 @@ datagram until it sees 90 51 FF. A move onto a position (absolute, relative,
 home, preset recall) is accepted at once and completed only once the head has
 arrived. A command that finishes in place, including a continuous drive, is
 already done, so that reply is the completion.
+
+An inquiry (81 09 ..., or the controller's 91 09 7E 7E 03 enlargement read)
+is answered at once with the state packet its parser reads.
 """
 
 from __future__ import annotations
@@ -12,8 +15,9 @@ from __future__ import annotations
 import logging
 import socket
 import threading
+from collections.abc import Callable
 
-from ptz import PtzState
+from ptz import Inquiry, PtzState
 
 log = logging.getLogger("visca")
 
@@ -54,6 +58,150 @@ def _nibble_bytes(value: int) -> bytes:
     )
 
 
+def _status(value: int) -> bytes:
+    """90 50 vv FF. Focus mode, white balance, color temperature, and the on/off flags."""
+    return bytes((0x90, 0x50, value & 0xFF, 0xFF))
+
+
+def _on_off(on: bool) -> bytes:
+    return _status(0x02 if on else 0x03)
+
+
+def _byte_nibbles(value: int) -> bytes:
+    value &= 0xFF
+    return bytes(((value >> 4) & 0x0F, value & 0x0F))
+
+
+def _wide_byte(value: int) -> bytes:
+    """90 50 00 00 0p 0q FF. Brightness, contrast, and the gain inquiries."""
+    return bytes((0x90, 0x50, 0x00, 0x00)) + _byte_nibbles(value) + bytes((0xFF,))
+
+
+def _low_nibble(value: int) -> bytes:
+    """90 50 00 00 00 0p FF."""
+    return bytes((0x90, 0x50, 0x00, 0x00, 0x00, value & 0x0F, 0xFF))
+
+
+def _short_pair(value: int) -> bytes:
+    """90 50 0p 0q FF. Shutter, iris, and bright position."""
+    return bytes((0x90, 0x50)) + _byte_nibbles(value) + bytes((0xFF,))
+
+
+def _position(value: int) -> bytes:
+    return bytes((0x90, 0x50)) + _nibble_bytes(value) + bytes((0xFF,))
+
+
+def _flip_code(state: Inquiry) -> int:
+    return (1 if state.flip_h else 0) | (2 if state.flip_v else 0)
+
+
+def _lens_block(state: Inquiry) -> bytes:
+    focus_bit = 0x01 if state.focus_auto else 0x00
+    return (
+        bytes((0x90, 0x50))
+        + _nibble_bytes(state.zoom)
+        + bytes((0x00, 0x00))
+        + _nibble_bytes(state.focus)
+        + bytes((0x00, focus_bit, 0x00, 0xFF))
+    )
+
+
+def _camera_block(state: Inquiry) -> bytes:
+    # r is one nibble, so color-temp mode 0x20 is reported by the wb inquiry instead.
+    flags = 0x04 if state.backlight else 0x00
+    return bytes(
+        (
+            0x90,
+            0x50,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            state.wb_mode & 0x0F,
+            0x00,
+            0x00,
+            flags,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0xFF,
+        )
+    )
+
+
+def _other_block(state: Inquiry) -> bytes:
+    power = 0x01 if state.power else 0x00
+    reverse = 0x04 if state.flip_h else 0x00
+    return bytes((0x90, 0x50, power, reverse, 0x00, 0x00)) + bytes(9) + bytes((0xFF,))
+
+
+def _enlargement_block(state: Inquiry) -> bytes:
+    return bytes(
+        (
+            0x90,
+            0x50,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+            0x01 if state.flip_v else 0x00,
+            0x00,
+            _flip_code(state),
+            0x00,
+            0x00,
+            0xFF,
+        )
+    )
+
+
+def _pan_tilt_reply(state: Inquiry) -> bytes:
+    return bytes((0x90, 0x50)) + _nibble_bytes(state.pan) + _nibble_bytes(state.tilt) + bytes((0xFF,))
+
+
+# Payloads of the controller's inq table, without the 8x 09 header and the FF tail.
+_STATE_REPLIES: dict[bytes, Callable[[Inquiry], bytes]] = {
+    bytes.fromhex("0447"): lambda state: _position(state.zoom),
+    bytes.fromhex("0438"): lambda state: _on_off(state.focus_auto),
+    bytes.fromhex("0448"): lambda state: _position(state.focus),
+    bytes.fromhex("0435"): lambda state: _status(state.wb_mode),
+    bytes.fromhex("0443"): lambda state: _wide_byte(0),
+    bytes.fromhex("0444"): lambda state: _wide_byte(0),
+    bytes.fromhex("0420"): lambda state: _status(state.color_temp),
+    bytes.fromhex("0439"): lambda state: _status(0x00),
+    bytes.fromhex("044a"): lambda state: _short_pair(0),
+    bytes.fromhex("044b"): lambda state: _short_pair(0),
+    bytes.fromhex("044d"): lambda state: _short_pair(0),
+    bytes.fromhex("043e"): lambda state: _status(0x03),
+    bytes.fromhex("044e"): lambda state: _wide_byte(0),
+    bytes.fromhex("0433"): lambda state: _on_off(state.backlight),
+    bytes.fromhex("0405"): lambda state: _status(0x02),
+    bytes.fromhex("0442"): lambda state: _wide_byte(0),
+    bytes.fromhex("0606"): lambda state: _status(0x03),
+    bytes.fromhex("0463"): lambda state: _status(0x02),
+    bytes.fromhex("0461"): lambda state: _on_off(state.flip_h),
+    bytes.fromhex("0466"): lambda state: _on_off(state.flip_v),
+    bytes.fromhex("0449"): lambda state: _low_nibble(0),
+    bytes.fromhex("0612"): _pan_tilt_reply,
+    bytes.fromhex("042c"): lambda state: _status(0x00),
+    bytes.fromhex("0458"): lambda state: _status(0x02),
+    bytes.fromhex("04a1"): lambda state: _wide_byte(state.brightness),
+    bytes.fromhex("04a2"): lambda state: _wide_byte(state.contrast),
+    bytes.fromhex("04a4"): lambda state: _status(_flip_code(state)),
+    bytes.fromhex("044f"): lambda state: _low_nibble(0),
+    bytes.fromhex("04a9"): lambda state: _status(0x01),
+    bytes.fromhex("7e7e00"): _lens_block,
+    bytes.fromhex("7e7e01"): _camera_block,
+    bytes.fromhex("7e7e02"): _other_block,
+    bytes.fromhex("7e7e03"): _enlargement_block,
+}
+
+
 class ViscaCodec:
     def __init__(self, ptz: PtzState) -> None:
         self.ptz = ptz
@@ -62,11 +210,12 @@ class ViscaCodec:
     def handle(self, data: bytes) -> bytes:
         if not data:
             return self._settle_reply()
-        if data[0] & 0xF0 != 0x80 or data[-1] != 0xFF or len(data) < 3:
+        if len(data) < 3 or data[-1] != 0xFF:
             return self._unknown_complete(data)
-        if data[1] == 0x09:
+        # 0x81 is a normal command address. 0x91 is the controller's enlargement inquiry.
+        if data[1] == 0x09 and (data[0] & 0xF0) in (0x80, 0x90):
             return self._inquiry(data)
-        if data[1] != 0x01:
+        if data[0] & 0xF0 != 0x80 or data[1] != 0x01:
             return self._unknown_complete(data)
         self._command(data)
         return self._settle_reply()
@@ -185,8 +334,11 @@ class ViscaCodec:
         if op == 0x0C and data[4] in (0x02, 0x03):
             self.ptz.bump_image("gain", 8 if data[4] == 0x02 else -8)
             return
+        if op == 0x33 and data[4] in (0x02, 0x03):
+            self.ptz.set_backlight(data[4] == 0x02)
+            return
         if op == 0x35 and data[4] in _WB:
-            self.ptz.set_wb(_WB[data[4]])
+            self.ptz.set_wb(_WB[data[4]], data[4])
             return
         if op == 0x20:
             # Direct color temperature is 7 bytes. Up/down/reset are 6, and a
@@ -231,21 +383,10 @@ class ViscaCodec:
             self.ptz.preset_recall(number)
 
     def _inquiry(self, data: bytes) -> bytes:
-        payload = data[2:-1]
-        if payload == bytes.fromhex("0438"):
-            mode = 0x02 if self.ptz.inquiry_focus_auto() else 0x03
-            return bytes((0x90, 0x50, mode, 0xFF))
-        if payload == bytes.fromhex("0447"):
-            return bytes((0x90, 0x50)) + _nibble_bytes(self.ptz.inquiry_zoom()) + bytes((0xFF,))
-        if payload == bytes.fromhex("0448"):
-            return bytes((0x90, 0x50)) + _nibble_bytes(self.ptz.inquiry_focus()) + bytes((0xFF,))
-        if payload == bytes.fromhex("0612"):
-            pan, tilt = self.ptz.inquiry_pan_tilt()
-            return bytes((0x90, 0x50)) + _nibble_bytes(pan) + _nibble_bytes(tilt) + bytes((0xFF,))
-        if payload == bytes.fromhex("7e7e02"):
-            power_bit = 0x01 if self.ptz.inquiry_power() else 0x00
-            return bytes((0x90, 0x50, power_bit, 0x00, 0x00, 0x00)) + bytes(9) + bytes((0xFF,))
-        return bytes.fromhex("905002ff")
+        reply = _STATE_REPLIES.get(data[2:-1])
+        if reply is None:
+            return bytes.fromhex("905002ff")
+        return reply(self.ptz.inquiry())
 
 
 class ViscaServer:

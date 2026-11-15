@@ -272,6 +272,75 @@ def test_udp_server_answers_like_the_controller_socket():
         server.close()
 
 
+def test_state_inquiries_match_the_controller_parser():
+    builder = _builder()
+    parser = _parser()
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+
+    def ask(name):
+        reply = codec.handle(bytes.fromhex(builder.commands["inq"][name]))
+        assert reply not in (ACK, COMPLETED)
+        assert reply[0:2] == bytes.fromhex("9050") and reply[-1] == 0xFF
+        parsed = parser.interpret_inquire(reply.hex())
+        assert isinstance(parsed, list) and parsed, (name, reply.hex())
+        return reply, parsed
+
+    for name, command in builder.commands["inq"].items():
+        if not command:
+            continue
+        ask(name)
+
+    codec.handle(_packet(builder, "focus_mode_manual"))
+    assert ask("focus_mode")[1] == ["03"]
+
+    codec.handle(_packet(builder, "brightness_direct", 0xAB))
+    reply, parsed = ask("brightness")
+    assert reply == bytes.fromhex("905000000a0bff")
+    assert parsed == ["0a0b"]
+
+    codec.handle(_packet(builder, "contrast_direct", 0x10))
+    assert ask("contrast") == (bytes.fromhex("905000000100ff"), ["0100"])
+
+    codec.handle(_packet(builder, "color_temp_direct", 40))
+    assert ask("color_temp")[1] == ["28"]
+    assert ask("wb_mode")[1] == ["20"]
+
+    codec.handle(_packet(builder, "wb_indoor"))
+    assert ask("wb_mode")[1] == ["01"]
+    _, camera = ask("camera_block")
+    assert camera[2] == "1"
+
+    codec.handle(_packet(builder, "backlight", 2))
+    assert ask("backlight_mode")[1] == ["02"]
+    _, camera = ask("camera_block")
+    assert camera[5] == "4"
+
+    codec.handle(_packet(builder, "flip_hv"))
+    assert ask("flip")[1] == ["03"]
+    codec.handle(_packet(builder, "lr_reverse_on"))
+    assert ask("lr_reverse")[1] == ["02"]
+    codec.handle(_packet(builder, "ud_reverse_on"))
+    assert ask("picture_flip")[1] == ["02"]
+    assert ask("other_block")[1][0] == "1"
+    assert ask("other_block")[1][1] == "4"
+
+    codec.handle(_packet(builder, "power_off"))
+    assert ask("other_block")[1][0] == "0"
+
+    reply = codec.handle(bytes.fromhex("91097e7e03ff"))
+    assert len(reply) == 16 and reply[0:2] == bytes.fromhex("9050")
+
+    codec.handle(_packet(builder, "power_on"))
+    assert codec.handle(_packet(builder, "pan_direct_abs", 24, 24, 1000, 0)) == ACK
+    reply, parsed = ask("pan_tilt_pos")
+    assert len(parsed) == 2
+    assert reply != ACK
+    assert codec.handle(b"") == ACK
+    _, lens = ask("lens_block")
+    assert len(lens) == 3
+
+
 def test_home_aim_frames_the_stage():
     home = aim_direction(0, 0)
     assert home[2] < -0.9
