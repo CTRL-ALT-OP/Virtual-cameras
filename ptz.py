@@ -190,6 +190,7 @@ class PtzState:
             self.goto_tilt = max(TILT_MIN_UNITS, min(TILT_MAX_UNITS, tilt_units))
             self.goto_pan_rate = max(units_per_sec(pan_speed), units_per_sec(1))
             self.goto_tilt_rate = max(units_per_sec(tilt_speed), units_per_sec(1))
+            self._release_if_arrived()
 
     def goto_home(self, zoom: bool) -> None:
         with self._lock:
@@ -206,6 +207,7 @@ class PtzState:
                 self.goto_zoom_rate = zoom_units_per_sec(4)
             else:
                 self.goto_zoom = None
+            self._release_if_arrived()
 
     def zoom_drive(self, direction: int, speed: int) -> None:
         """direction +1 tele, -1 wide, 0 stop."""
@@ -321,7 +323,36 @@ class PtzState:
             self.goto_pan_rate = units_per_sec(self.recall_speed)
             self.goto_tilt_rate = units_per_sec(self.recall_speed)
             self.goto_zoom_rate = zoom_units_per_sec(4)
+            self._release_if_arrived()
             return True
+
+    def motion_active(self) -> bool:
+        """True while a commanded move still has pan, tilt, or zoom left to travel."""
+        with self._lock:
+            return self.mode == "goto"
+
+    def _release_if_arrived(self) -> None:
+        """Drop a goto that is already on its target so completion is not deferred."""
+        if not (
+            self._at_target(self.pan_units, self.goto_pan)
+            and self._at_target(self.tilt_units, self.goto_tilt)
+            and self._at_target(float(self.zoom), self.goto_zoom)
+        ):
+            return
+        if self.goto_pan is not None:
+            self.pan_units = self.goto_pan
+        if self.goto_tilt is not None:
+            self.tilt_units = self.goto_tilt
+        if self.goto_zoom is not None:
+            self.zoom = int(round(self.goto_zoom))
+        self.mode = "idle"
+        self.goto_pan = None
+        self.goto_tilt = None
+        self.goto_zoom = None
+
+    @staticmethod
+    def _at_target(current: float, target: float | None) -> bool:
+        return target is None or abs(current - target) <= 0.5
 
     def update(self, dt: float, subject_distance: float | None = None) -> None:
         with self._lock:

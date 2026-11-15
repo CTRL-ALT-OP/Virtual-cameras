@@ -1,8 +1,10 @@
 """Raw VISCA-over-UDP, the dialect the PTZOptics controller sends on port 1259.
 
-Action commands get one completion datagram (90 51 FF). The controller treats that
-as finished and does not wait. An empty follow-up, which its check() sends after
-an ACK, gets the same completion so that exchange cannot block.
+The controller's run() treats 90 41 FF as accepted and polls with an empty
+datagram until it sees 90 51 FF. A move onto a position (absolute, relative,
+home, preset recall) is accepted at once and completed only once the head has
+arrived. A command that finishes in place, including a continuous drive, is
+already done, so that reply is the completion.
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from ptz import PtzState
 
 log = logging.getLogger("visca")
 
+ACK = bytes.fromhex("9041ff")
 COMPLETED = bytes.fromhex("9051ff")
 
 _WB = {
@@ -58,7 +61,7 @@ class ViscaCodec:
 
     def handle(self, data: bytes) -> bytes:
         if not data:
-            return COMPLETED
+            return self._settle_reply()
         if data[0] & 0xF0 != 0x80 or data[-1] != 0xFF or len(data) < 3:
             return self._unknown_complete(data)
         if data[1] == 0x09:
@@ -66,13 +69,18 @@ class ViscaCodec:
         if data[1] != 0x01:
             return self._unknown_complete(data)
         self._command(data)
+        return self._settle_reply()
+
+    def _settle_reply(self) -> bytes:
+        if self.ptz.motion_active():
+            return ACK
         return COMPLETED
 
     def _unknown_complete(self, data: bytes) -> bytes:
         if data not in self._unknown:
             self._unknown.add(data)
-            log.info("VISCA completed without a picture change: %s", data.hex())
-        return COMPLETED
+            log.info("VISCA command had no picture change: %s", data.hex())
+        return self._settle_reply()
 
     def _command(self, data: bytes) -> None:
         kind = data[2] if len(data) > 2 else 0

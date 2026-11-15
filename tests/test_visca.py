@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from ptz import PAN_LIMIT_UNITS, PtzState, aim_direction
-from visca_server import COMPLETED, ViscaCodec, ViscaServer
+from visca_server import ACK, COMPLETED, ViscaCodec, ViscaServer
 
 CONTROLLER = Path(r"C:\Code\Repos\Camera-controller")
 
@@ -186,6 +186,66 @@ def test_power_and_flip():
     assert view.power is True
 
 
+def test_position_move_completes_only_after_arrival():
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    # Absolute pan to 1000 at speed 24. Tilt stays at 0.
+    packet = bytes.fromhex("81010602181800030e0800000000ff")
+    assert codec.handle(packet) == ACK
+    assert ptz.inquiry_pan_tilt() == (0, 0)
+    assert codec.handle(b"") == ACK
+    ptz.update(0.05)
+    assert ptz.inquiry_pan_tilt() != (1000, 0)
+    assert codec.handle(b"") == ACK
+    ptz.update(3.0)
+    assert ptz.inquiry_pan_tilt() == (1000, 0)
+    assert codec.handle(b"") == COMPLETED
+    assert codec.handle(packet) == COMPLETED
+
+
+def test_home_and_preset_complete_only_after_arrival():
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    away = bytes.fromhex("81010602181800030e0800000000ff")
+    assert codec.handle(away) == ACK
+    ptz.update(3.0)
+    assert codec.handle(b"") == COMPLETED
+    assert codec.handle(bytes.fromhex("8101044700004e20ff")) == COMPLETED
+    assert ptz.zoom == 20000
+    assert codec.handle(bytes.fromhex("8101043f0104ff")) == COMPLETED
+
+    assert codec.handle(bytes.fromhex("81010604ff")) == ACK
+    ptz.update(0.05)
+    assert ptz.inquiry_pan_tilt() != (0, 0)
+    assert codec.handle(b"") == ACK
+    ptz.update(3.0)
+    assert ptz.inquiry_pan_tilt() == (0, 0)
+    assert codec.handle(b"") == COMPLETED
+
+    assert codec.handle(bytes.fromhex("8101043f0204ff")) == ACK
+    ptz.update(0.05)
+    assert ptz.inquiry_pan_tilt() != (1000, 0)
+    assert codec.handle(b"") == ACK
+    ptz.update(3.0)
+    assert codec.handle(b"") == COMPLETED
+    assert ptz.inquiry_pan_tilt() == (1000, 0)
+    assert ptz.zoom == 20000
+
+
+def test_stop_and_continuous_drive_complete_immediately():
+    ptz = PtzState()
+    codec = ViscaCodec(ptz)
+    assert codec.handle(bytes.fromhex("81010602181800030e0800000000ff")) == ACK
+    assert codec.handle(bytes.fromhex("8101060100000303ff")) == COMPLETED
+    assert ptz.motion_active() is False
+    assert codec.handle(b"") == COMPLETED
+    assert codec.handle(bytes.fromhex("8101060107070103ff")) == COMPLETED
+    assert codec.handle(bytes.fromhex("8101040702ff")) == COMPLETED
+    ptz.update(0.2)
+    assert ptz.pan_units < 0
+    assert ptz.zoom > 0
+
+
 def test_udp_server_answers_like_the_controller_socket():
     ptz = PtzState()
     server = ViscaServer(ptz, host="127.0.0.1", port=18765)
@@ -198,6 +258,15 @@ def test_udp_server_answers_like_the_controller_socket():
         assert sock.recv(256) == bytes.fromhex("905002ff")
         sock.send(b"")
         assert sock.recv(256) == bytes.fromhex("9051ff")
+        sock.send(bytes.fromhex("81010602181800030e0800000000ff"))
+        assert sock.recv(256) == ACK
+        ptz.update(0.05)
+        sock.send(b"")
+        assert sock.recv(256) == ACK
+        ptz.update(3.0)
+        sock.send(b"")
+        assert sock.recv(256) == COMPLETED
+        assert ptz.inquiry_pan_tilt() == (1000, 0)
     finally:
         sock.close()
         server.close()
